@@ -1,6 +1,6 @@
 /* Direct Backblaze B2 S3-compatible browser client.
    Credentials exist only in this page's JavaScript memory; never persist them. */
-import { S3Client, HeadBucketCommand, PutObjectCommand, GetObjectCommand } from "https://esm.sh/@aws-sdk/client-s3@3.850.0?bundle";
+import { S3Client, PutObjectCommand, GetObjectCommand } from "https://esm.sh/@aws-sdk/client-s3@3.850.0?bundle";
 
 (() => {
   const $ = id => document.getElementById(id);
@@ -86,7 +86,7 @@ import { S3Client, HeadBucketCommand, PutObjectCommand, GetObjectCommand } from 
     if (/InvalidAccessKeyId|InvalidToken/i.test(code + " " + message)) return "Backblaze rejected the Application Key ID. Check that you copied the Key ID correctly.";
     if (/SignatureDoesNotMatch|AccessDenied|Forbidden/i.test(code + " " + message)) return "Backblaze denied access. Check the Application Key secret, bucket access, and Read/Write permissions.";
     if (/NoSuchBucket|NotFound/i.test(code + " " + message)) return "The bucket was not found or this key cannot access it. Check the bucket name and region.";
-    if (/Failed to fetch|NetworkError|CORS|fetch/i.test(message)) return "The browser could not reach Backblaze. Check the bucket CORS rule for this site and allow the S3 Head Bucket, Get Object, and Put Object operations.";
+    if (/Failed to fetch|NetworkError|CORS|fetch/i.test(message)) return "The browser could not reach Backblaze. Check the bucket CORS rule for https://keemail-user.github.io and allow S3 Get Object and S3 Put Object, with allowedHeaders set to [\"*\"].";
     return message;
   }
 
@@ -109,8 +109,15 @@ import { S3Client, HeadBucketCommand, PutObjectCommand, GetObjectCommand } from 
         requestChecksumCalculation: "WHEN_REQUIRED",
         responseChecksumValidation: "WHEN_REQUIRED"
       });
-      // A real signed request: do not show Connected unless B2 accepts the credentials and bucket access.
-      await candidate.send(new HeadBucketCommand({ Bucket: BUCKET }));
+      // Backblaze does not allow S3 Head Bucket in browser CORS rules. Verify credentials
+      // with a tiny, repeatable object write under music/ instead. This requires the
+      // same write permission the backup feature needs and does not expose the key.
+      await candidate.send(new PutObjectCommand({
+        Bucket: BUCKET,
+        Key: PREFIX + ".keemail-connection-check",
+        Body: new Blob(["Keemail Studio connection verified."]),
+        ContentType: "text/plain"
+      }));
       client = candidate;
       keyIdInput.value = "";
       appKeyInput.value = "";
@@ -162,8 +169,8 @@ import { S3Client, HeadBucketCommand, PutObjectCommand, GetObjectCommand } from 
       setStatus("Connected · " + completed + " file(s) uploaded", true);
       notify(completed + " file(s) uploaded to your private Backblaze bucket.");
     } catch (error) {
-      uploadStatus.textContent = error.message;
-      notify("Upload failed: " + (error.message || "Check your key permissions and bucket CORS."));
+      uploadStatus.textContent = explainError(error);
+      notify("Upload failed: " + explainError(error));
     } finally {
       uploadButton.disabled = false;
       uploadInput.value = "";
