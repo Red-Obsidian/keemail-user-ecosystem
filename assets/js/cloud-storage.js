@@ -1,10 +1,11 @@
-/* Keemail Studio private Backblaze B2 client.
-   B2 credentials remain inside the Cloudflare Worker. The browser receives only
-   an 8-hour session token and 5-minute presigned object URLs. */
+/* Direct Backblaze B2 S3-compatible browser client.
+   Credentials exist only in this page's JavaScript memory; never persist them. */
+import { S3Client, PutObjectCommand, GetObjectCommand } from "https://esm.sh/@aws-sdk/client-s3@3.850.0?bundle";
+
 (() => {
   const $ = id => document.getElementById(id);
-  const apiInput = $("cloudApiUrl");
-  const passwordInput = $("cloudPassword");
+  const keyIdInput = $("b2KeyId");
+  const appKeyInput = $("b2ApplicationKey");
   const statusEl = $("cloudConnectionStatus");
   const filesEl = $("cloudFiles");
   const uploadStatus = $("cloudUploadStatus");
@@ -13,48 +14,43 @@
   const refreshButton = $("cloudRefresh");
   const connectButton = $("cloudConnect");
   const disconnectButton = $("cloudDisconnect");
-  const TOKEN_KEY = "kme.cloudSession";
-  let token = sessionStorage.getItem(TOKEN_KEY) || "";
-  let apiBase = localStorage.getItem("kme.cloudApiUrl") || "";
+
+  const REGION = "us-east-005";
+  const ENDPOINT = "https://s3.us-east-005.backblazeb2.com";
+  const BUCKET = "keemail-studio-private";
+  const PREFIX = "music/";
+  const INDEX_KEY = "keemail.b2.uploadIndex";
+  let client = null;
 
   function notify(message) {
     const toast = $("toast");
     if (!toast) return;
     toast.textContent = message;
     toast.classList.add("show");
-    setTimeout(() => toast.classList.remove("show"), 2800);
+    setTimeout(() => toast.classList.remove("show"), 3200);
   }
 
   function setStatus(message, connected = false) {
     statusEl.textContent = message;
     statusEl.classList.toggle("ready", connected);
-    uploadStatus.textContent = connected ? "Connected to your private B2 bucket." : "Connect in Settings to begin.";
-  }
-
-  function normalizeApi(value) {
-    const u = new URL(value.trim());
-    if (u.protocol !== "https:" && u.hostname !== "localhost") throw new Error("Use your HTTPS Cloudflare Worker URL.");
-    return u.origin;
-  }
-
-  async function api(path, options = {}) {
-    if (!apiBase) throw new Error("Enter your Cloudflare Worker URL in Settings.");
-    const headers = new Headers(options.headers || {});
-    if (token) headers.set("Authorization", "Bearer " + token);
-    if (options.body && !headers.has("Content-Type")) headers.set("Content-Type", "application/json");
-    const response = await fetch(apiBase + path, { ...options, headers });
-    const data = await response.json().catch(() => ({}));
-    if (response.status === 401) {
-      token = "";
-      sessionStorage.removeItem(TOKEN_KEY);
-      setStatus("Session expired. Connect again.");
-    }
-    if (!response.ok) throw new Error(data.error || "Cloud request failed (" + response.status + ").");
-    return data;
+    uploadStatus.textContent = connected
+      ? "Connected to Backblaze B2 · credentials held in this tab only."
+      : "Connect in Settings to begin.";
   }
 
   function escapeHtml(value) {
-    return String(value).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+    return String(value).replace(/[&<>"']/g, c => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+    }[c]));
+  }
+
+  function readIndex() {
+    try { return JSON.parse(localStorage.getItem(INDEX_KEY) || "[]"); }
+    catch { return []; }
+  }
+
+  function saveIndex(items) {
+    localStorage.setItem(INDEX_KEY, JSON.stringify(items.slice(0, 500)));
   }
 
   function prettySize(bytes) {
@@ -62,64 +58,55 @@
     return (bytes / 1048576).toFixed(1) + " MB";
   }
 
-  function renderFiles(files) {
+  function renderFiles() {
+    const files = readIndex();
     if (!files.length) {
       filesEl.className = "empty";
-      filesEl.innerHTML = "<b>Your private cloud library is empty</b><p>Upload a song, beat, sample, or project export to get started.</p>";
+      filesEl.innerHTML = "<b>No cloud uploads recorded in this browser</b><p>Upload a file here and it will appear in this list. This direct browser connection does not provide remote bucket browsing.</p>";
       return;
     }
     filesEl.className = "cloud-file-list";
-    filesEl.innerHTML = files.map(file => {
-      const name = file.key.split("/").pop().replace(/^[0-9a-f-]{36}-/, "");
-      return '<div class="cloud-file"><span class="cloud-file-icon">♫</span><div class="cloud-file-name"><b>' + escapeHtml(name) + '</b><small>' + prettySize(file.size) + (file.lastModified ? " · " + new Date(file.lastModified).toLocaleDateString() : "") + '</small></div><button class="secondary" data-cloud-download="' + escapeHtml(file.key) + '">Download</button></div>';
-    }).join("");
+    filesEl.innerHTML = files.map((file, i) =>
+      '<div class="cloud-file"><span class="cloud-file-icon">♫</span><div class="cloud-file-name"><b>' +
+      escapeHtml(file.name) + '</b><small>' + prettySize(file.size) + ' · ' +
+      escapeHtml(new Date(file.uploadedAt).toLocaleDateString()) +
+      '</small></div><button class="secondary" data-cloud-download="' + i + '">Download</button></div>'
+    ).join("");
   }
 
-  async function refreshFiles() {
-    if (!token) {
-      filesEl.className = "empty";
-      filesEl.innerHTML = "<b>Cloud storage not connected</b><p>Connect your private B2 bucket in Settings.</p>";
-      return;
-    }
-    filesEl.className = "empty";
-    filesEl.innerHTML = "<p>Loading your private cloud files…</p>";
-    try {
-      const data = await api("/api/files");
-      renderFiles(data.files || []);
-      if (data.truncated) notify("Showing the first 500 cloud files.");
-    } catch (error) {
-      filesEl.className = "empty";
-      filesEl.innerHTML = "<b>Could not load cloud files</b><p>" + escapeHtml(error.message) + "</p>";
-    }
+  function requireClient() {
+    if (!client) throw new Error("Enter your Backblaze keys and connect in Settings first.");
+    return client;
   }
 
   async function connect() {
+    const accessKeyId = keyIdInput.value.trim();
+    const secretAccessKey = appKeyInput.value.trim();
+    if (!accessKeyId || !secretAccessKey) {
+      notify("Enter both your Backblaze Application Key ID and Application Key.");
+      return;
+    }
+    connectButton.disabled = true;
+    connectButton.textContent = "Connecting…";
     try {
-      apiBase = normalizeApi(apiInput.value);
-      localStorage.setItem("kme.cloudApiUrl", apiBase);
-      const password = passwordInput.value;
-      if (!password) throw new Error("Enter your Keemail cloud password.");
-      connectButton.disabled = true;
-      connectButton.textContent = "Connecting…";
-      const response = await fetch(apiBase + "/api/login", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ password })
+      client = new S3Client({
+        region: REGION,
+        endpoint: ENDPOINT,
+        forcePathStyle: true,
+        credentials: { accessKeyId, secretAccessKey },
+        maxAttempts: 2,
+        requestChecksumCalculation: "WHEN_REQUIRED",
+        responseChecksumValidation: "WHEN_REQUIRED"
       });
-      const data = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(data.error || "Login failed.");
-      token = data.token;
-      sessionStorage.setItem(TOKEN_KEY, token);
-      passwordInput.value = "";
-      await api("/api/me");
-      setStatus("Connected · private B2 storage ready", true);
-      notify("Keemail cloud storage connected.");
-      await refreshFiles();
+      // Do not retain the secret in an input after creating the in-memory client.
+      keyIdInput.value = "";
+      appKeyInput.value = "";
+      setStatus("Credentials loaded · ready to transfer files", true);
+      notify("Backblaze credentials loaded in this tab. Upload a small test file to verify access.");
     } catch (error) {
-      token = "";
-      sessionStorage.removeItem(TOKEN_KEY);
-      setStatus(error.message);
-      notify(error.message);
+      client = null;
+      setStatus("Could not initialize B2 connection");
+      notify(error.message || "Could not initialize Backblaze connection.");
     } finally {
       connectButton.disabled = false;
       connectButton.textContent = "Connect";
@@ -127,69 +114,84 @@
   }
 
   async function uploadFiles() {
-    if (!token) return notify("Connect your cloud storage in Settings first.");
+    if (!client) return notify("Connect Backblaze in Settings first.");
     const files = Array.from(uploadInput.files || []);
     if (!files.length) return;
     uploadButton.disabled = true;
     let completed = 0;
+    const index = readIndex();
     try {
       for (const file of files) {
+        if (file.size > 500 * 1024 * 1024) {
+          throw new Error(file.name + " is larger than the 500 MB per-file limit.");
+        }
         uploadStatus.textContent = "Uploading " + file.name + " (" + (completed + 1) + "/" + files.length + ")…";
-        const signed = await api("/api/uploads/sign", {
-          method: "POST",
-          body: JSON.stringify({
-            filename: file.name,
-            contentType: file.type || "application/octet-stream",
-            size: file.size
-          })
+        const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 180) || "audio-file";
+        const key = PREFIX + crypto.randomUUID() + "-" + safeName;
+        await requireClient().send(new PutObjectCommand({
+          Bucket: BUCKET,
+          Key: key,
+          Body: file,
+          ContentType: file.type || "application/octet-stream"
+        }));
+        index.unshift({
+          key,
+          name: file.name,
+          size: file.size,
+          type: file.type || "application/octet-stream",
+          uploadedAt: new Date().toISOString()
         });
-        const result = await fetch(signed.uploadUrl, {
-          method: "PUT",
-          headers: { "Content-Type": file.type || "application/octet-stream" },
-          body: file
-        });
-        if (!result.ok) throw new Error("Backblaze upload failed for " + file.name + " (" + result.status + "). Check the bucket CORS policy and application-key permissions.");
         completed++;
+        saveIndex(index);
+        renderFiles();
       }
-      notify(completed + " file(s) uploaded to your private cloud.");
-      await refreshFiles();
+      setStatus("Connected · " + completed + " file(s) uploaded", true);
+      notify(completed + " file(s) uploaded to your private Backblaze bucket.");
     } catch (error) {
-      notify(error.message);
       uploadStatus.textContent = error.message;
+      notify("Upload failed: " + (error.message || "Check your key permissions and bucket CORS."));
     } finally {
       uploadButton.disabled = false;
       uploadInput.value = "";
-      if (token && completed === files.length) uploadStatus.textContent = "Upload complete · private B2 storage connected.";
+      if (completed === files.length && completed) uploadStatus.textContent = "Upload complete · files stored in private B2.";
     }
   }
 
-  async function downloadFile(key) {
+  async function downloadFile(indexValue) {
     try {
-      const data = await api("/api/download?key=" + encodeURIComponent(key));
+      const file = readIndex()[Number(indexValue)];
+      if (!file) throw new Error("That file is not in this browser's upload list.");
+      const response = await requireClient().send(new GetObjectCommand({
+        Bucket: BUCKET,
+        Key: file.key
+      }));
+      const bytes = await response.Body.transformToByteArray();
+      const blob = new Blob([bytes], { type: file.type || "application/octet-stream" });
+      const url = URL.createObjectURL(blob);
       const link = document.createElement("a");
-      link.href = data.downloadUrl;
-      link.target = "_blank";
-      link.rel = "noopener";
-      link.download = key.split("/").pop();
+      link.href = url;
+      link.download = file.name;
       document.body.appendChild(link);
       link.click();
       link.remove();
+      URL.revokeObjectURL(url);
     } catch (error) {
-      notify(error.message);
+      notify("Download failed: " + (error.message || "Check your key permissions and bucket CORS."));
     }
   }
 
   connectButton.addEventListener("click", connect);
   disconnectButton.addEventListener("click", () => {
-    token = "";
-    sessionStorage.removeItem(TOKEN_KEY);
-    setStatus("Disconnected");
-    refreshFiles();
-    notify("Cloud session ended in this tab.");
+    if (client) client.destroy();
+    client = null;
+    keyIdInput.value = "";
+    appKeyInput.value = "";
+    setStatus("Disconnected · credentials cleared from this tab");
+    notify("Backblaze connection closed.");
   });
-  refreshButton.addEventListener("click", refreshFiles);
+  refreshButton.addEventListener("click", renderFiles);
   uploadButton.addEventListener("click", () => {
-    if (!token) return notify("Connect your cloud storage in Settings first.");
+    if (!client) return notify("Connect Backblaze in Settings first.");
     uploadInput.click();
   });
   uploadInput.addEventListener("change", uploadFiles);
@@ -198,17 +200,7 @@
     if (button) downloadFile(button.dataset.cloudDownload);
   });
 
-  apiInput.value = apiBase;
-  if (apiBase && token) {
-    api(apiBase ? "/api/me" : "/api/me")
-      .then(() => { setStatus("Connected · private B2 storage ready", true); refreshFiles(); })
-      .catch(() => { token = ""; sessionStorage.removeItem(TOKEN_KEY); setStatus("Session expired. Connect again."); });
-  } else {
-    setStatus("Not connected");
-  }
-
-  window.KeemailCloud = {
-    isConnected: () => Boolean(token),
-    refresh: refreshFiles
-  };
+  renderFiles();
+  setStatus("Not connected · credentials are not saved");
+  window.KeemailCloud = { isConnected: () => Boolean(client), refresh: renderFiles };
 })();
