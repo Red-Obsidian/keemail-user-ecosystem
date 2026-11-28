@@ -41,7 +41,7 @@ Example S3 CORS rule (merge with existing rules rather than overwriting them):
   {
     "corsRuleName": "keemailStudioBrowser",
     "allowedOrigins": ["https://keemail-user.github.io"],
-    "allowedOperations": ["S3 Get Object", "S3 Put Object"],
+    "allowedOperations": ["S3 Head Bucket", "S3 Get Object", "S3 Put Object"],
     "allowedHeaders": ["*"],
     "maxAgeSeconds": 3600
   }
