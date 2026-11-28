@@ -26,11 +26,26 @@ See [docs/UNIQUE-SYNTH-BRIDGE.md](docs/UNIQUE-SYNTH-BRIDGE.md). Configure the de
 
 ## Private Backblaze cloud storage
 
-A Cloudflare Worker gateway and browser cloud-library interface are included:
+Keemail Studio connects directly from the browser to the private Backblaze B2 S3-compatible API. It uses the bucket `keemail-studio-private` in region `us-east-005` and stores objects under `music/`.
 
-- Worker source and deployment instructions: [cloudflare-worker/README.md](cloudflare-worker/README.md)
-- Browser client: `assets/js/cloud-storage.js`
-- The Backblaze bucket stays private; the browser uses short-lived signed URLs.
-- Backblaze credentials must be configured as Cloudflare Worker secrets, never GitHub secrets or frontend variables.
+- Enter the Backblaze Application Key ID and Application Key in **Settings**.
+- Credentials are held only in JavaScript memory for the current tab and are not saved in localStorage, sessionStorage, or the repository.
+- Configure bucket CORS for the GitHub Pages origin before uploading or downloading.
+- The browser keeps a local index of files uploaded through that browser. Direct browser mode cannot remotely list the bucket's objects because Backblaze's documented S3 CORS operations do not include List Objects. Files uploaded from another device will not automatically appear in this local list.
+- Use a bucket-restricted read/write application key with a `music/` prefix. Do not use your master key.
 
-The GitHub Pages site and the Cloudflare Worker are deployed separately. The cloud-storage controls become usable after the Worker is deployed, its secrets are configured, and the bucket's S3 CORS rule allows only the GitHub Pages origin.
+Example S3 CORS rule (merge with existing rules rather than overwriting them):
+
+```json
+[
+  {
+    "corsRuleName": "keemailStudioBrowser",
+    "allowedOrigins": ["https://keemail-user.github.io"],
+    "allowedOperations": ["S3 Get Object", "S3 Put Object"],
+    "allowedHeaders": ["*"],
+    "maxAgeSeconds": 3600
+  }
+]
+```
+
+Backblaze reference: [S3-compatible API](https://www.backblaze.com/docs/cloud-storage-s3-compatible-api), [CORS rules](https://www.backblaze.com/docs/cloud-storage-cross-origin-resource-sharing-rules).
