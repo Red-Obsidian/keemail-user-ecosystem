@@ -35,7 +35,30 @@ Use a standard application key restricted to the `keemail-studio-private` bucket
 
 ## Backblaze bucket CORS
 
-Because uploads/downloads use short-lived presigned URLs directly from the browser, configure the private bucket's CORS policy to allow the exact origin `https://keemail-user.github.io`, the `GET`, `PUT`, and `HEAD` methods, and the `Content-Type` request header. Do not use a wildcard origin.
+Because uploads/downloads use short-lived presigned URLs directly from the browser, configure the private bucket's S3 CORS policy to allow the exact origin `https://keemail-user.github.io`, the `GET`, `PUT`, and `HEAD` methods, and the `Content-Type` request header. Do not make the bucket public and do not use a wildcard origin.
+
+For the standard Backblaze account console, the B2 CLI is the documented route for managing CORS. After installing the Backblaze B2 CLI and authorizing it with your account, save this as `cors-rules.json`:
+
+```json
+[
+  {
+    "corsRuleName": "keemailStudioWeb",
+    "allowedOrigins": ["https://keemail-user.github.io"],
+    "allowedOperations": ["S3 Put Object", "S3 Get Object", "S3 Head Object"],
+    "allowedHeaders": ["content-type"],
+    "maxAgeSeconds": 3600
+  }
+]
+```
+
+Then run this command in PowerShell from the folder containing that file:
+
+```powershell
+$corsRules = Get-Content ".\\cors-rules.json" -Raw
+b2 bucket update --cors-rules $corsRules keemail-studio-private allPrivate
+```
+
+This updates the CORS rules and explicitly keeps the bucket private. If you already have custom CORS rules, merge them into the JSON array before applying it, because this command replaces the current rule set. See Backblaze's [CORS CLI guide](https://www.backblaze.com/docs/cloud-storage-enable-cors-with-the-cli).
 
 ## Security notes
 
