@@ -1,0 +1,11 @@
+name = "keemail-studio-storage"
+main = "src/index.js"
+compatibility_date = "2026-11-27"
+compatibility_flags = ["nodejs_compat"]
+workers_dev = true
+
+[vars]
+B2_ENDPOINT = "https://s3.us-east-005.backblazeb2.com"
+B2_REGION = "us-east-005"
+B2_BUCKET = "keemail-studio-private"
+ALLOWED_ORIGIN = "https://keemail-user.github.io"
