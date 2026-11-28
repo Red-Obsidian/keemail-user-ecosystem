@@ -1,6 +1,6 @@
 /* Direct Backblaze B2 S3-compatible browser client.
    Credentials exist only in this page's JavaScript memory; never persist them. */
-import { S3Client, PutObjectCommand, GetObjectCommand } from "https://esm.sh/@aws-sdk/client-s3@3.850.0?bundle";
+import { S3Client, HeadBucketCommand, PutObjectCommand, GetObjectCommand } from "https://esm.sh/@aws-sdk/client-s3@3.850.0?bundle";
 
 (() => {
   const $ = id => document.getElementById(id);
@@ -11,6 +11,7 @@ import { S3Client, PutObjectCommand, GetObjectCommand } from "https://esm.sh/@aw
   const uploadStatus = $("cloudUploadStatus");
   const uploadInput = $("cloudUploadInput");
   const uploadButton = $("cloudUploadButton");
+  const backupButton = $("cloudBackupLibrary");
   const refreshButton = $("cloudRefresh");
   const connectButton = $("cloudConnect");
   const disconnectButton = $("cloudDisconnect");
@@ -79,6 +80,16 @@ import { S3Client, PutObjectCommand, GetObjectCommand } from "https://esm.sh/@aw
     return client;
   }
 
+  function explainError(error) {
+    const code = error?.name || error?.Code || "";
+    const message = error?.message || String(error);
+    if (/InvalidAccessKeyId|InvalidToken/i.test(code + " " + message)) return "Backblaze rejected the Application Key ID. Check that you copied the Key ID correctly.";
+    if (/SignatureDoesNotMatch|AccessDenied|Forbidden/i.test(code + " " + message)) return "Backblaze denied access. Check the Application Key secret, bucket access, and Read/Write permissions.";
+    if (/NoSuchBucket|NotFound/i.test(code + " " + message)) return "The bucket was not found or this key cannot access it. Check the bucket name and region.";
+    if (/Failed to fetch|NetworkError|CORS|fetch/i.test(message)) return "The browser could not reach Backblaze. Check the bucket CORS rule for this site and allow the S3 Head Bucket, Get Object, and Put Object operations.";
+    return message;
+  }
+
   async function connect() {
     const accessKeyId = keyIdInput.value.trim();
     const secretAccessKey = appKeyInput.value.trim();
@@ -89,7 +100,7 @@ import { S3Client, PutObjectCommand, GetObjectCommand } from "https://esm.sh/@aw
     connectButton.disabled = true;
     connectButton.textContent = "Connecting…";
     try {
-      client = new S3Client({
+      const candidate = new S3Client({
         region: REGION,
         endpoint: ENDPOINT,
         forcePathStyle: true,
@@ -98,15 +109,18 @@ import { S3Client, PutObjectCommand, GetObjectCommand } from "https://esm.sh/@aw
         requestChecksumCalculation: "WHEN_REQUIRED",
         responseChecksumValidation: "WHEN_REQUIRED"
       });
-      // Do not retain the secret in an input after creating the in-memory client.
+      // A real signed request: do not show Connected unless B2 accepts the credentials and bucket access.
+      await candidate.send(new HeadBucketCommand({ Bucket: BUCKET }));
+      client = candidate;
       keyIdInput.value = "";
       appKeyInput.value = "";
-      setStatus("Credentials loaded · ready to transfer files", true);
-      notify("Backblaze credentials loaded in this tab. Upload a small test file to verify access.");
+      setStatus("Verified · Backblaze accepted the key and bucket access", true);
+      notify("Backblaze connection verified successfully.");
     } catch (error) {
       client = null;
-      setStatus("Could not initialize B2 connection");
-      notify(error.message || "Could not initialize Backblaze connection.");
+      setStatus("Connection failed · " + explainError(error));
+      uploadStatus.textContent = explainError(error);
+      notify("Backblaze connection failed: " + explainError(error));
     } finally {
       connectButton.disabled = false;
       connectButton.textContent = "Connect";
@@ -157,6 +171,56 @@ import { S3Client, PutObjectCommand, GetObjectCommand } from "https://esm.sh/@aw
     }
   }
 
+  async function backupLibrary() {
+    if (!client) return notify("Verify your Backblaze connection in Settings first.");
+    if (!window.KeemailDB?.all) return notify("Keemail's local music library is unavailable in this page.");
+    backupButton.disabled = true;
+    let uploaded = 0;
+    try {
+      const assets = await window.KeemailDB.all();
+      const audioAssets = assets.filter(asset => asset?.blob instanceof Blob && asset.blob.size);
+      if (!audioAssets.length) {
+        uploadStatus.textContent = "Your Keemail library has no stored audio to back up yet.";
+        return notify("No locally stored Keemail audio was found.");
+      }
+      const index = readIndex();
+      for (const asset of audioAssets) {
+        const baseName = (asset.title || asset.name || "audio-" + asset.id)
+          .replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 150) || "audio";
+        const key = PREFIX + "library/" + encodeURIComponent(asset.id) + "-" + baseName;
+        uploadStatus.textContent = "Backing up " + baseName + " (" + (uploaded + 1) + "/" + audioAssets.length + ")…";
+        await requireClient().send(new PutObjectCommand({
+          Bucket: BUCKET,
+          Key: key,
+          Body: asset.blob,
+          ContentType: asset.mimeType || asset.blob.type || "application/octet-stream"
+        }));
+        const entry = {
+          key,
+          name: asset.title || asset.name || baseName,
+          size: asset.blob.size,
+          type: asset.mimeType || asset.blob.type || "application/octet-stream",
+          uploadedAt: new Date().toISOString(),
+          source: asset.source || "keemail-library",
+          assetId: asset.id
+        };
+        const existing = index.findIndex(item => item.key === key);
+        if (existing >= 0) index.splice(existing, 1);
+        index.unshift(entry);
+        saveIndex(index);
+        uploaded++;
+      }
+      renderFiles();
+      uploadStatus.textContent = "Keemail library backup complete · " + uploaded + " audio file(s) uploaded.";
+      notify("Backed up " + uploaded + " Keemail library audio file(s) to private B2.");
+    } catch (error) {
+      uploadStatus.textContent = "Library backup failed: " + explainError(error);
+      notify("Library backup failed: " + explainError(error));
+    } finally {
+      backupButton.disabled = false;
+    }
+  }
+
   async function downloadFile(indexValue) {
     try {
       const file = readIndex()[Number(indexValue)];
@@ -190,6 +254,7 @@ import { S3Client, PutObjectCommand, GetObjectCommand } from "https://esm.sh/@aw
     notify("Backblaze connection closed.");
   });
   refreshButton.addEventListener("click", renderFiles);
+  backupButton.addEventListener("click", backupLibrary);
   uploadButton.addEventListener("click", () => {
     if (!client) return notify("Connect Backblaze in Settings first.");
     uploadInput.click();
